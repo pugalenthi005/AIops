@@ -1,0 +1,15 @@
+.venv/
+.env
+config/tokens.json
+config/*.tmp
+experiments/backups/
+experiments/runs/
+data/
+logs/
+*.db
+*.db-wal
+*.db-shm
+*.joblib
+*.bak
+__pycache__/
+*.pyc
