@@ -37,6 +37,13 @@ if str(BASE_DIR) not in sys.path:
     sys.path.insert(0, str(BASE_DIR))
 
 import evaluator as lab_evaluator  # read-only reuse of EvalConfig & is_sample_fresh
+try:
+    import predictor as lab_predictor  # read-only OLS baseline predictor
+except Exception as _pred_exc:
+    lab_predictor = None  # type: ignore[assignment]
+    _PREDICTOR_IMPORT_ERROR: str | None = f"{type(_pred_exc).__name__}: {_pred_exc}"
+else:
+    _PREDICTOR_IMPORT_ERROR = None
 
 DEFAULT_DB_PATH = BASE_DIR / "data" / "monitor.db"
 DEFAULT_API_URL = "http://127.0.0.1:5000"
@@ -519,6 +526,202 @@ def _evaluate_close_gate(
             "so ticket closure remains disabled."
         ),
     }
+
+
+_PRED_MODEL_ID = "ols_linear_v1_baseline"
+_PRED_MODEL_LABEL = "OLS linear trend (preliminary predictive baseline)"
+_PRED_CONFIDENCE_STATUS = "UNVALIDATED_PRELIMINARY_HEURISTIC"
+_PRED_STALE_STATUSES = frozenset(
+    {"STALE_DATA", "SENSOR_DISCONNECTED", "INVALID_LATEST_SAMPLE", "NO_DATA"}
+)
+
+
+def _unavailable_predictions(
+    *,
+    device_id: str | None,
+    error: str,
+    db_provenance: str,
+) -> dict[str, Any]:
+    return {
+        "available": False,
+        "error": error,
+        "model_id": _PRED_MODEL_ID,
+        "model_label": _PRED_MODEL_LABEL,
+        "confidence_status": _PRED_CONFIDENCE_STATUS,
+        "dataset_kind": "UNKNOWN",
+        "dashboard_db_provenance": db_provenance,
+        "device_id": device_id,
+        "thresholds": {
+            "source": "unavailable",
+            "explicitly_supplied": False,
+            "runtime_verified": False,
+            "verification_status": "UNVERIFIED_UNAVAILABLE",
+            "warning": "Threshold configuration status unavailable because predictor did not run.",
+        },
+        "active_warnings": [],
+        "active_warnings_count": 0,
+        "metrics": {},
+    }
+
+
+def _finite_float_or_none(val: Any) -> float | None:
+    if isinstance(val, bool) or not isinstance(val, (int, float)):
+        return None
+    try:
+        out = float(val)
+    except (TypeError, ValueError, OverflowError):
+        return None
+    return out if math.isfinite(out) else None
+
+
+def _classify_prediction_trend(slope: Any, min_slope_per_s: Any) -> str:
+    s = _finite_float_or_none(slope)
+    band = _finite_float_or_none(min_slope_per_s)
+    if s is not None and band is not None and band > 0.0:
+        if s >= band:
+            return "RISING"
+        if s <= -band:
+            return "FALLING"
+        return "STABLE"
+    return "UNKNOWN"
+
+
+def _classify_status_group(status: str) -> str:
+    if status == "WARNING":
+        return "warning"
+    if status == "ALREADY_EXCEEDED":
+        return "exceeded"
+    if status == "OUT_OF_HORIZON":
+        return "horizon"
+    if status in _PRED_STALE_STATUSES:
+        return "stale"
+    if status == "INSUFFICIENT_DATA":
+        return "insufficient"
+    return "neutral"
+
+
+def _enrich_predictions(raw: dict[str, Any], *, db_provenance: str) -> dict[str, Any]:
+    out = dict(raw)
+    out.setdefault("model_id", _PRED_MODEL_ID)
+    out.setdefault("model_label", _PRED_MODEL_LABEL)
+    out.setdefault("confidence_status", _PRED_CONFIDENCE_STATUS)
+    out.setdefault("dataset_kind", "UNKNOWN")
+    out["dashboard_db_provenance"] = db_provenance
+
+    raw_warnings = out.get("active_warnings")
+    if raw_warnings is None:
+        out["active_warnings"] = []
+    elif isinstance(raw_warnings, (list, tuple)):
+        out["active_warnings"] = [str(item) for item in raw_warnings]
+    else:
+        return _unavailable_predictions(
+            device_id=out.get("device_id") if isinstance(out.get("device_id"), str) else None,
+            error="invalid_predictor_active_warnings_payload",
+            db_provenance=db_provenance,
+        )
+    out["active_warnings_count"] = len(out["active_warnings"])
+
+    thr = out.get("thresholds")
+    if not isinstance(thr, dict):
+        out["thresholds"] = {
+            "source": "unknown",
+            "explicitly_supplied": False,
+            "runtime_verified": False,
+            "verification_status": "UNVERIFIED_UNKNOWN",
+            "warning": "Threshold configuration verification status missing from predictor output.",
+        }
+    else:
+        thr_copy = dict(thr)
+        thr_copy["runtime_verified"] = bool(thr_copy.get("runtime_verified", False))
+        thr_copy["explicitly_supplied"] = bool(thr_copy.get("explicitly_supplied", False))
+        thr_copy.setdefault("verification_status", "UNVERIFIED_UNKNOWN")
+        out["thresholds"] = thr_copy
+
+    raw_metrics = out.get("metrics")
+    if not isinstance(raw_metrics, dict):
+        return _unavailable_predictions(
+            device_id=out.get("device_id") if isinstance(out.get("device_id"), str) else None,
+            error="invalid_predictor_metrics_payload",
+            db_provenance=db_provenance,
+        )
+
+    enriched: dict[str, dict[str, Any]] = {}
+    for mid, m in raw_metrics.items():
+        if not isinstance(m, dict):
+            continue
+        mc = dict(m)
+        status = str(mc.get("status") or "NO_DATA")
+        mc["status"] = status
+        mc["status_group"] = _classify_status_group(status)
+        mc["trend"] = _classify_prediction_trend(mc.get("slope"), mc.get("min_slope_per_s"))
+
+        eta = _finite_float_or_none(mc.get("eta_s"))
+        eta_valid = eta is not None and eta > 0.0
+        if status == "WARNING" and eta_valid:
+            mc["eta_display_kind"] = "ACTIONABLE"
+            mc["display_eta_s"] = round(eta, 2)
+        elif status == "OUT_OF_HORIZON" and eta_valid:
+            mc["eta_display_kind"] = "OUT_OF_HORIZON"
+            mc["display_eta_s"] = round(eta, 2)
+        elif status == "ALREADY_EXCEEDED":
+            mc["eta_display_kind"] = "ALREADY_EXCEEDED"
+            mc["display_eta_s"] = None
+        else:
+            mc["eta_display_kind"] = "SUPPRESSED"
+            mc["display_eta_s"] = None
+        enriched[str(mid)] = mc
+
+    out["metrics"] = enriched
+    return out
+
+
+def _collect_predictions(
+    *,
+    db_path: Path,
+    selected_device: str | None,
+    now_ts: float,
+    eval_cfg: lab_evaluator.EvalConfig,
+    db_provenance: str,
+) -> dict[str, Any]:
+    if not selected_device:
+        return _unavailable_predictions(
+            device_id=None,
+            error="no_device_selected",
+            db_provenance=db_provenance,
+        )
+    if lab_predictor is None:
+        return _unavailable_predictions(
+            device_id=selected_device,
+            error=_PREDICTOR_IMPORT_ERROR or "predictor_unavailable",
+            db_provenance=db_provenance,
+        )
+    try:
+        raw = lab_predictor.safe_forecast_device_from_db(
+            db_path=db_path,
+            device_id=selected_device,
+            now_ts=now_ts,
+            eval_config=eval_cfg,
+            dataset_kind="UNKNOWN",
+        )
+        if not isinstance(raw, dict):
+            return _unavailable_predictions(
+                device_id=selected_device,
+                error=f"invalid_predictor_return_type:{type(raw).__name__}",
+                db_provenance=db_provenance,
+            )
+        if raw.get("available") is not True:
+            return _unavailable_predictions(
+                device_id=selected_device,
+                error=str(raw.get("error") or "predictor_unavailable"),
+                db_provenance=db_provenance,
+            )
+        return _enrich_predictions(raw, db_provenance=db_provenance)
+    except Exception as exc:
+        return _unavailable_predictions(
+            device_id=selected_device,
+            error=f"{type(exc).__name__}: {exc}",
+            db_provenance=db_provenance,
+        )
 
 
 def _collect_dashboard_snapshot(
@@ -1072,6 +1275,14 @@ def _collect_dashboard_snapshot(
         api_health=api_health,
     )
 
+    predictions = _collect_predictions(
+        db_path=db_path,
+        selected_device=selected_device,
+        now_ts=now,
+        eval_cfg=eval_cfg,
+        db_provenance=db_provenance,
+    )
+
     return {
         "generated_at": now,
         "generated_at_iso": datetime.fromtimestamp(now, tz=timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
@@ -1132,6 +1343,7 @@ def _collect_dashboard_snapshot(
             "counts": notif_counts,
             "items": notifications,
         },
+        "predictions": predictions,
     }
 
 
@@ -1222,6 +1434,25 @@ DASHBOARD_HTML = r"""<!doctype html>
   .muted { color: var(--muted); }
   .empty { color: var(--muted); font-size: 12.5px; padding: 10px 0; }
   @media (max-width: 600px) { .two-col { grid-template-columns: 1fr; } }
+  .pred-panel { background: var(--panel-alt); border: 1px solid var(--border); border-radius: 10px; padding: 12px 14px; margin: 14px 0; }
+  .pred-head { display: flex; flex-wrap: wrap; justify-content: space-between; align-items: baseline; gap: 8px; margin-bottom: 6px; }
+  .pred-title { font-size: 13.5px; font-weight: 600; color: var(--text); margin: 0; }
+  .pred-meta { display: flex; flex-wrap: wrap; gap: 8px; align-items: center; font-size: 11.5px; color: var(--muted); margin-bottom: 8px; }
+  .pred-pill { display: inline-block; padding: 2px 7px; border-radius: 999px; font-size: 11px; font-weight: 600; border: 1px solid var(--border); }
+  .pred-pill-warn { color: #fecaca; border-color: #ef4444; background: rgba(239,68,68,0.16); }
+  .pred-pill-exceeded { color: #fee2e2; border-color: #dc2626; background: rgba(220,38,38,0.28); }
+  .pred-pill-horizon { color: #bfdbfe; border-color: var(--accent); background: rgba(74,163,255,0.12); }
+  .pred-pill-stale { color: #fde68a; border-color: #d97706; background: rgba(217,119,6,0.16); }
+  .pred-pill-insuff { color: #cbd5e1; border-color: #64748b; background: rgba(100,116,139,0.16); }
+  .pred-pill-neutral { color: var(--muted); border-color: var(--border); background: transparent; }
+  .pred-thr-unverified { color: #fde68a; border-color: #d97706; background: rgba(217,119,6,0.16); }
+  .pred-thr-verified { color: #86efac; border-color: #16a34a; background: rgba(22,163,74,0.14); }
+  .pred-eta-action { color: #fecaca; font-weight: 600; }
+  .pred-eta-horizon { color: #bfdbfe; }
+  .pred-eta-none { color: var(--muted); }
+  .pred-note { font-size: 11.2px; color: var(--muted); margin: 6px 0 0; }
+  .pred-err { color: #fca5a5; font-size: 12px; padding: 6px 0; }
+  .pred-hidden { display: none; }
 </style>
 </head>
 <body>
@@ -1257,6 +1488,32 @@ DASHBOARD_HTML = r"""<!doctype html>
   <div id="prov-banner" class="banner"></div>
 
   <section class="kpi-grid" id="kpi-grid"></section>
+  <section id="prediction-panel" class="pred-panel" aria-label="Predictive monitoring baseline">
+    <div class="pred-head">
+      <h2 class="pred-title">Predictive Monitoring — OLS linear trend (preliminary predictive baseline)</h2>
+      <span id="pred-device-meta" class="mono muted">device: —</span>
+    </div>
+    <div id="pred-meta" class="pred-meta"></div>
+    <div id="pred-error" class="pred-err pred-hidden"></div>
+    <div class="table-wrap">
+      <table>
+        <thead>
+          <tr>
+            <th>Metric</th>
+            <th>Current Value</th>
+            <th>Threshold</th>
+            <th>Trend</th>
+            <th>Est. Time to Threshold</th>
+            <th>Prediction Status</th>
+          </tr>
+        </thead>
+        <tbody id="pred-tbody">
+          <tr><td colspan="6" class="empty">Waiting for prediction baseline…</td></tr>
+        </tbody>
+      </table>
+    </div>
+    <p id="pred-note" class="pred-note">Preliminary predictive baseline only; accuracy is not validated. Read-only; does not create tickets or notifications.</p>
+  </section>
 
   <section class="two-col">
     <div class="card">
@@ -1726,6 +1983,181 @@ DASHBOARD_HTML = r"""<!doctype html>
     }
   }
 
+  const PRED_METRIC_ORDER = ["cpu", "ram", "disk", "cpu_temp", "surface_temp"];
+  const PRED_STALE_SET = new Set(["STALE_DATA", "SENSOR_DISCONNECTED", "INVALID_LATEST_SAMPLE", "NO_DATA"]);
+
+  function fmtPredEta(sec) {
+    if (typeof sec !== "number" || !Number.isFinite(sec) || sec <= 0) return "—";
+    if (sec < 60) return `${sec.toFixed(1)}s`;
+    const mins = Math.floor(sec / 60);
+    const rem = Math.round(sec - mins * 60);
+    return rem > 0 ? `${mins}m ${rem}s` : `${mins}m`;
+  }
+
+  function derivePredTrend(m) {
+    if (m.trend === "RISING" || m.trend === "FALLING" || m.trend === "STABLE") return m.trend;
+    const s = m.slope, band = m.min_slope_per_s;
+    if (typeof s === "number" && Number.isFinite(s) && typeof band === "number" && Number.isFinite(band) && band > 0) {
+      if (s >= band) return "RISING";
+      if (s <= -band) return "FALLING";
+      return "STABLE";
+    }
+    return "UNKNOWN";
+  }
+
+  function predTrendLabel(trend) {
+    if (trend === "RISING") return "Rising";
+    if (trend === "FALLING") return "Falling";
+    if (trend === "STABLE") return "Stable";
+    return "—";
+  }
+
+  function predStatusInfo(status) {
+    if (status === "WARNING") return { cls: "pred-pill pred-pill-warn", text: "WARNING" };
+    if (status === "ALREADY_EXCEEDED") return { cls: "pred-pill pred-pill-exceeded", text: "ALREADY EXCEEDED (not predictive)" };
+    if (status === "OUT_OF_HORIZON") return { cls: "pred-pill pred-pill-horizon", text: "OUT OF HORIZON" };
+    if (PRED_STALE_SET.has(status)) return { cls: "pred-pill pred-pill-stale", text: String(status).replace(/_/g, " ") };
+    if (status === "INSUFFICIENT_DATA") return { cls: "pred-pill pred-pill-insuff", text: "INSUFFICIENT DATA" };
+    return { cls: "pred-pill pred-pill-neutral", text: String(status || "UNKNOWN").replace(/_/g, " ") };
+  }
+
+  function renderPredictionsError(err) {
+    const errEl = document.getElementById("pred-error");
+    const tbody = document.getElementById("pred-tbody");
+    if (errEl) {
+      errEl.className = "pred-err";
+      errEl.textContent = `Predictive panel unavailable: ${err}`;
+    }
+    if (tbody) {
+      const td = el("td", { className: "empty" }, "Prediction data unavailable; existing monitoring unaffected.");
+      td.colSpan = 6;
+      tbody.replaceChildren(el("tr", null, td));
+    }
+  }
+
+  function renderPredictions(snap) {
+    const devMeta = document.getElementById("pred-device-meta");
+    const metaEl = document.getElementById("pred-meta");
+    const errEl = document.getElementById("pred-error");
+    const tbody = document.getElementById("pred-tbody");
+    const noteEl = document.getElementById("pred-note");
+    if (!devMeta || !metaEl || !errEl || !tbody) return;
+
+    const p = snap && snap.predictions;
+    const selectedDev = (snap && snap.device && snap.device.selected) || "(none)";
+    if (!p || typeof p !== "object" || Array.isArray(p)) {
+      devMeta.textContent = `device: ${selectedDev}`;
+      metaEl.replaceChildren();
+      renderPredictionsError("missing predictions payload");
+      return;
+    }
+
+    devMeta.textContent = `device: ${p.device_id || selectedDev}`;
+    const thr = (p.thresholds && typeof p.thresholds === "object" && !Array.isArray(p.thresholds)) ? p.thresholds : {};
+    const verified = thr.runtime_verified === true;
+    const thrStatus = String(thr.verification_status || "UNVERIFIED_UNKNOWN");
+    const thrBadge = el(
+      "span",
+      { className: verified ? "pred-pill pred-thr-verified" : "pred-pill pred-thr-unverified" },
+      `Thresholds: ${thrStatus}`
+    );
+    const thrDetail = el(
+      "span",
+      { className: "mono" },
+      `source=${thr.source || "unknown"} explicit=${Boolean(thr.explicitly_supplied)} runtime_verified=${verified}`
+    );
+    const baselineBadge = el(
+      "span",
+      { className: "pred-pill pred-pill-neutral" },
+      `${p.confidence_status || "UNVALIDATED_PRELIMINARY_HEURISTIC"}`
+    );
+    const dsSpan = el("span", { className: "mono" }, `dataset=${p.dataset_kind || "UNKNOWN"}`);
+    metaEl.replaceChildren(baselineBadge, thrBadge, thrDetail, dsSpan);
+
+    if (noteEl) {
+      const warnTxt = (!verified && thr.warning) ? ` ${thr.warning}` : "";
+      noteEl.textContent = `${p.model_label || "OLS linear trend (preliminary predictive baseline)"} — predictive accuracy not validated; read-only (no automatic tickets).${warnTxt}`;
+    }
+
+    if (p.available !== true) {
+      errEl.className = "pred-err";
+      errEl.textContent = `Predictions unavailable: ${p.error || "unknown_error"} (existing monitoring, ticketing, and notifications unaffected).`;
+      const td = el("td", { className: "empty" }, "No predictive forecasts available for current view.");
+      td.colSpan = 6;
+      tbody.replaceChildren(el("tr", null, td));
+      return;
+    }
+
+    errEl.className = "pred-err pred-hidden";
+    errEl.textContent = "";
+
+    const metrics = (p.metrics && typeof p.metrics === "object" && !Array.isArray(p.metrics)) ? p.metrics : {};
+    const keys = PRED_METRIC_ORDER.filter(k => Object.prototype.hasOwnProperty.call(metrics, k));
+    for (const k of Object.keys(metrics)) {
+      if (!keys.includes(k)) keys.push(k);
+    }
+
+    if (keys.length === 0) {
+      const td = el("td", { className: "empty" }, "No metrics returned by predictor.");
+      td.colSpan = 6;
+      tbody.replaceChildren(el("tr", null, td));
+      return;
+    }
+
+    const rows = [];
+    for (const mid of keys) {
+      const m = metrics[mid];
+      if (!m || typeof m !== "object" || Array.isArray(m)) continue;
+      const unit = m.unit ? ` ${m.unit}` : "";
+      const valTxt = (typeof m.latest_value === "number" && Number.isFinite(m.latest_value))
+        ? `${m.latest_value.toFixed(1)}${unit}`
+        : "—";
+      const thrTxt = (typeof m.threshold === "number" && Number.isFinite(m.threshold))
+        ? `${m.threshold.toFixed(1)}${unit}`
+        : "—";
+      const trendTxt = predTrendLabel(derivePredTrend(m));
+      const status = String(m.status || "NO_DATA");
+      const info = predStatusInfo(status);
+
+      let etaNode;
+      if (status === "WARNING" && typeof m.display_eta_s === "number" && Number.isFinite(m.display_eta_s)) {
+        etaNode = el("span", { className: "pred-eta-action mono" }, fmtPredEta(m.display_eta_s));
+      } else if (status === "WARNING" && typeof m.eta_s === "number" && Number.isFinite(m.eta_s) && m.eta_s > 0) {
+        etaNode = el("span", { className: "pred-eta-action mono" }, fmtPredEta(m.eta_s));
+      } else if (status === "OUT_OF_HORIZON") {
+        const rawEta = (typeof m.display_eta_s === "number" && Number.isFinite(m.display_eta_s))
+          ? m.display_eta_s
+          : m.eta_s;
+        const hz = m.heuristic_gates && m.heuristic_gates.warning_horizon_s;
+        const hzTxt = (typeof hz === "number" && Number.isFinite(hz)) ? `${hz}s` : "configured";
+        etaNode = (typeof rawEta === "number" && Number.isFinite(rawEta) && rawEta > 0)
+          ? el("span", { className: "pred-eta-horizon mono" }, `${fmtPredEta(rawEta)} (outside ${hzTxt} warning horizon)`)
+          : el("span", { className: "pred-eta-none" }, "—");
+      } else {
+        etaNode = el("span", { className: "pred-eta-none" }, "—");
+      }
+
+      const reasonSpan = m.suppression_reason
+        ? el("span", { className: "muted mono" }, ` (${m.suppression_reason})`)
+        : null;
+      const statusCell = reasonSpan
+        ? el("td", null, el("span", { className: info.cls }, info.text), reasonSpan)
+        : el("td", null, el("span", { className: info.cls }, info.text));
+
+      rows.push(
+        el("tr", null,
+          el("td", null, m.label || mid),
+          el("td", { className: "mono" }, valTxt),
+          el("td", { className: "mono" }, thrTxt),
+          el("td", null, trendTxt),
+          el("td", null, etaNode),
+          statusCell
+        )
+      );
+    }
+    tbody.replaceChildren(...rows);
+  }
+
   function renderSnapshot(snap) {
     const dev = snap.device.selected || "(none)";
     syncDeviceSelect(snap.device.available || [], snap.device.selected || "");
@@ -1778,6 +2210,13 @@ DASHBOARD_HTML = r"""<!doctype html>
       kpiGrid.appendChild(makeKpi("ESP32 Surface Temp", hm.state, prov, valTxt, sub, null));
     } else {
       kpiGrid.appendChild(makeKpi("ESP32 Surface Temp", "NO_DATA", prov, "NO DATA", `No hardware_telemetry targeting ${dev}`, null));
+    }
+
+    // Predictive monitoring baseline (isolated so errors never affect existing UI).
+    try {
+      renderPredictions(snap);
+    } catch (err) {
+      renderPredictionsError(err);
     }
 
     // Charts scoped to selected device.
