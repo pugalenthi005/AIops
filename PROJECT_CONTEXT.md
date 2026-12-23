@@ -2,14 +2,15 @@
 
 Last updated: 2026-12-23
 Repository: https://github.com/pugalenthi005/AIops
-Current verified checkpoint: `5d7c485`
-(`feat: add secure monitoring dashboard with regression tests`)
+Frozen prototype checkpoint: `9ae6eae` (2026-12-23)
+(`feat: complete integrated laptop and ESP32 demo lifecycle`)
 
 ## Objective
 
 Build an AIOps monitoring prototype in two stages:
 
-1. **Now:** complete the laptop + ESP32 + DS18B20 prototype.
+1. **Done:** laptop + ESP32 + DS18B20 prototype completed and frozen at
+   `9ae6eae` (2026-12-23).
 2. **Afterward:** integrate Raspberry Pi 4 and cooling fan, once delivered.
 
 ## Scope
@@ -32,13 +33,34 @@ Verified milestones:
   unchanged. Dashboard ticket closure remains disabled when backend
   database identity cannot be verified.
 
-Not yet confirmed:
+- OLS predictive monitoring, `0283e8c` + `99d065d` (2026-12-23):
+  standalone OLS predictor 11/11 tests passed, dashboard regression 6/6
+  passed, predictive dashboard integration 7/7 passed — **24/24 total**.
+  Core modules and `monitor.db` unchanged.
 
-- Visual/live dashboard verification.
+- Integrated demo freeze, `9ae6eae` (2026-12-23):
 
-Next milestone:
+- All 9 services started successfully.
+- Repeated startup did not duplicate processes.
+- Live laptop and ESP32 telemetry verified.
+- Dashboard and OLS predictive panel working.
+- Simulated web failure returned HTTP 503.
+- Ticket #3 transitioned OPEN -> RECOVERED -> CLOSED.
+- Authenticated closure returned HTTP 200.
+- Six mock SMTP notifications observed in total.
+- 24 dashboard and predictor regression tests passed.
+- Earlier shutdown test preserved all 198 experiment files.
+- Two additional recovered heartbeat tickets were observed during restart;
+  they are not attributed to the web fault.
 
-- OLS-based predictive monitoring.
+Research limitations:
+
+- OLS is an unvalidated preliminary predictive baseline.
+- Runtime threshold identity remains unverified.
+- Physical CPU stress test aborted by thermal guard.
+- Real RAM/disk stress and DS18B20 disconnect tests deferred.
+- Notifications use mock SMTP, not external email.
+- Final post-demo shutdown/hash check must be confirmed.
 
 Deferred (not passed and not failed):
 

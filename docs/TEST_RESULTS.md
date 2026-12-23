@@ -3,6 +3,47 @@
 Only verified results are recorded here. Pending and deferred tests are
 listed explicitly and are **not** passes.
 
+## 2026-12-23 — Frozen integrated laptop + ESP32 prototype (`9ae6eae`)
+
+Verified evidence:
+
+- All 9 services started successfully.
+- Repeated startup did not duplicate processes.
+- Live laptop and ESP32 telemetry verified.
+- Dashboard and OLS predictive panel working.
+- Simulated web failure returned HTTP 503.
+- Ticket #3 transitioned OPEN -> RECOVERED -> CLOSED.
+- Authenticated closure returned HTTP 200.
+- Six mock SMTP notifications observed in total.
+- 24 dashboard and predictor regression tests passed.
+- Earlier shutdown test preserved all 198 experiment files.
+- Two additional recovered heartbeat tickets were observed during restart;
+  they are not attributed to the web fault.
+
+Research limitations:
+
+- OLS is an unvalidated preliminary predictive baseline.
+- Runtime threshold identity remains unverified.
+- Physical CPU stress test aborted by thermal guard.
+- Real RAM/disk stress and DS18B20 disconnect tests deferred.
+- Notifications use mock SMTP, not external email.
+- Final post-demo shutdown/hash check must be confirmed.
+
+## 2026-12-23 — OLS predictive monitoring (`99d065d`)
+
+- **Standalone OLS predictor: 11/11 tests passed**
+  (`predictor.py`, `tests/test_predictor.py`; isolated synthetic unit tests)
+- **Dashboard regression: 6/6 passed** (`tests/test_dashboard.py`)
+- **Predictive dashboard integration: 7/7 passed**
+  (`tests/test_dashboard_predictions.py`)
+- **Total: 24/24 passed**
+- **Core modules and `monitor.db`: unchanged**
+- OLS remains a **preliminary predictive baseline**
+  (`ols_linear_v1_baseline`, confidence status
+  `UNVALIDATED_PRELIMINARY_HEURISTIC`, dataset provenance kept explicit).
+- **Real-world predictive accuracy is not yet validated** — no accuracy
+  claim is made.
+
 ## 2026-12-23 — Milestone 3 dashboard (`5d7c485`)
 
 - **Dashboard implementation: committed and pushed**
@@ -54,8 +95,9 @@ listed explicitly and are **not** passes.
 
 | Test | Status |
 |---|---|
-| Visual/live dashboard verification | Not yet confirmed |
-| OLS-based predictive monitoring | Next milestone (not implemented/verified) |
+| Real-world OLS predictive accuracy | Not yet validated (unvalidated preliminary baseline) |
+| Runtime threshold identity | Unverified |
+| Final post-demo shutdown/hash check | Must be confirmed |
 
 ## Deferred — not passed, not failed
 
